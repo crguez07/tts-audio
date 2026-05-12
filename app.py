@@ -1,13 +1,9 @@
-import os, re, base64, tempfile, subprocess, json
-from flask import Flask, request, jsonify, render_template_string
+import os, re, base64, tempfile, io
+from flask import Flask, request, jsonify
+from gtts import gTTS
+from pydub import AudioSegment
 
 app = Flask(__name__)
-
-STYLES = {
-    'airport': dict(speed=140, fx="highpass=f=480,lowpass=f=3300,equalizer=f=2000:t=o:width=1200:g=7,acompressor=threshold=-20dB:ratio=14:attack=2:release=80,volume=1.5"),
-    'natural': dict(speed=160, fx="volume=1.0"),
-    'story':   dict(speed=130, fx="equalizer=f=300:t=o:width=200:g=4,equalizer=f=2800:t=o:width=1000:g=3,acompressor=threshold=-20dB:ratio=4:attack=10:release=250,volume=1.2"),
-}
 
 PHON_ES = [
     ('lengua','lén-gua'),('mengua','mén-gua'),('vergüenza','ber-güén-za'),
@@ -32,40 +28,31 @@ def prep_text(text, style, lang):
         text = re.sub(r'([.!?])\s+', r'\1... ', text)
     return text
 
-def synthesize(text, voice, speed, out_wav):
-    subprocess.run(
-        ['espeak-ng', '-v', voice, '-s', str(speed), '-a', '200', '-w', out_wav, text],
-        check=True, capture_output=True
-    )
-
 def generate_mp3(text_es, style, text_en=None):
-    cfg = STYLES.get(style, STYLES['natural'])
-    fx = cfg['fx']
-    speed = cfg['speed']
     with tempfile.TemporaryDirectory() as tmp:
-        es_wav = os.path.join(tmp, 'es.wav')
-        out_mp3 = os.path.join(tmp, 'out.mp3')
-        synthesize(prep_text(text_es, style, 'es'), 'es', speed, es_wav)
+        # Generar ES
+        es_text = prep_text(text_es, style, 'es')
+        tts_es = gTTS(es_text, lang='es', tld='es', slow=(style=='airport'))
+        es_mp3 = os.path.join(tmp, 'es.mp3')
+        tts_es.save(es_mp3)
+
         if text_en:
-            en_wav = os.path.join(tmp, 'en.wav')
-            synthesize(prep_text(text_en, style, 'en'), 'en-gb', speed, en_wav)
-            fc = (f'[0:a]{fx}[a1];[1:a]{fx}[a2];'
-                  f'aevalsrc=0:c=mono:s=44100:d=1.2[sil];'
-                  f'[a1][sil][a2]concat=n=3:v=0:a=1[out]')
-            subprocess.run([
-                'ffmpeg','-y','-loglevel','error',
-                '-i',es_wav,'-i',en_wav,
-                '-filter_complex',fc,'-map','[out]',
-                '-codec:a','libmp3lame','-qscale:a','3','-ar','44100',
-                '-id3v2_version','3','-metadata','title=Audio ES+EN',
-                out_mp3], check=True, capture_output=True)
+            # Generar EN
+            en_text = prep_text(text_en, style, 'en')
+            tts_en = gTTS(en_text, lang='en', tld='co.uk', slow=(style=='airport'))
+            en_mp3 = os.path.join(tmp, 'en.mp3')
+            tts_en.save(en_mp3)
+
+            # Unir con pausa
+            seg_es = AudioSegment.from_mp3(es_mp3)
+            seg_en = AudioSegment.from_mp3(en_mp3)
+            silence = AudioSegment.silent(duration=1200)
+            combined = seg_es + silence + seg_en
+            out_mp3 = os.path.join(tmp, 'out.mp3')
+            combined.export(out_mp3, format='mp3')
         else:
-            subprocess.run([
-                'ffmpeg','-y','-loglevel','error',
-                '-i',es_wav,'-af',fx,
-                '-codec:a','libmp3lame','-qscale:a','3','-ar','44100',
-                '-id3v2_version','3','-metadata','title=Audio ES',
-                out_mp3], check=True, capture_output=True)
+            out_mp3 = es_mp3
+
         with open(out_mp3, 'rb') as f:
             return base64.b64encode(f.read()).decode()
 
@@ -82,10 +69,6 @@ textarea:focus{outline:none;border-color:#378ADD;}
 .card{padding:12px;border-radius:10px;border:1.5px solid #e5e5e5;cursor:pointer;display:flex;flex-direction:column;gap:4px;background:#fff;transition:all .15s;}
 .card:hover{border-color:#93C5FD;}.card.active{border-color:#378ADD;background:#EBF4FF;}
 .card .ci{font-size:22px;}.card .cn{font-size:13px;font-weight:600;}.card .cd{font-size:11px;color:#888;}
-.row{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px;}
-.field{display:flex;flex-direction:column;gap:5px;flex:1;min-width:150px;}
-.field label{font-size:11px;font-weight:600;color:#777;}
-.sl{display:flex;align-items:center;gap:8px;}.sl input{flex:1;}.sl span{font-size:12px;color:#888;min-width:38px;text-align:right;}
 .bi-box{margin-top:14px;display:flex;align-items:center;gap:12px;padding:12px 14px;border:1px solid #e5e5e5;border-radius:10px;background:#f8f8f8;}
 .bi-box .bl{font-size:13px;font-weight:500;flex:1;}
 .tog{position:relative;width:40px;height:22px;flex-shrink:0;}
@@ -99,14 +82,6 @@ textarea:focus{outline:none;border-color:#378ADD;}
 .ts-lbl{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:#888;}
 .ts{font-size:11px;padding:2px 8px;border-radius:20px;}
 .ts.loading{background:#EBF4FF;color:#1A6BC4;}.ts.ok{background:#DCFCE7;color:#166534;}.ts.err{background:#FEE2E2;color:#991B1B;}
-.phon{margin-top:14px;border:1px solid #e5e5e5;border-radius:10px;overflow:hidden;}
-.phon-hdr{display:flex;align-items:center;padding:10px 14px;cursor:pointer;background:#f8f8f8;font-size:13px;font-weight:500;user-select:none;gap:8px;}
-.phon-hdr:hover{background:#f0f0f0;}
-.phon-body{display:none;padding:12px 14px;}.phon-body.open{display:block;}
-.dg{display:grid;grid-template-columns:1fr 1fr;gap:6px 14px;margin-bottom:8px;}
-.dh{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:#aaa;}
-.dg input{padding:5px 9px;border:1px solid #ddd;border-radius:7px;background:#fff;color:#111;font-size:12px;font-family:monospace;width:100%;}
-.prev{margin-top:10px;padding:8px 12px;font-size:12px;font-family:monospace;background:#f0f0f0;border-radius:8px;color:#666;display:none;line-height:1.6;}
 .btn-row{display:flex;gap:10px;margin-top:20px;}
 #btnG{font-size:14px;font-weight:700;padding:0 28px;height:44px;border-radius:10px;background:#378ADD;color:#fff;border:none;cursor:pointer;}
 #btnG:hover:not(:disabled){opacity:.88;}#btnG:disabled{opacity:.45;cursor:not-allowed;}
@@ -123,17 +98,14 @@ textarea:focus{outline:none;border-color:#378ADD;}
 @keyframes blink{0%,100%{opacity:1}50%{opacity:.2}}
 </style></head><body>
 <h1>🔊 Generador de Audio MP3</h1>
-<p class="sub">espeak-ng · ffmpeg · libmp3lame · ES + EN-GB</p>
+<p class="sub">Google TTS · ES + EN-GB · MP3 descargable</p>
 <textarea id="txt" placeholder="Escribe tu texto en español…">Bienvenidos al vuelo de Madrid a Barcelona. Por favor, abróchense los cinturones de seguridad.</textarea>
 <div class="sec"><div class="lbl">Estilo de voz</div>
 <div class="cards">
-  <div class="card active" data-s="airport" onclick="selCard(this)"><span class="ci">📢</span><span class="cn">Aeropuerto</span><span class="cd">EQ megafonía PA</span></div>
-  <div class="card" data-s="natural" onclick="selCard(this)"><span class="ci">🎙️</span><span class="cn">Natural</span><span class="cd">Voz neutra</span></div>
-  <div class="card" data-s="story" onclick="selCard(this)"><span class="ci">📖</span><span class="cn">Cuentos</span><span class="cd">Expresiva · cálida</span></div>
+  <div class="card active" data-s="airport" onclick="selCard(this)"><span class="ci">📢</span><span class="cn">Aeropuerto</span><span class="cd">Voz pausada</span></div>
+  <div class="card" data-s="natural" onclick="selCard(this)"><span class="ci">🎙️</span><span class="cn">Natural</span><span class="cd">Velocidad normal</span></div>
+  <div class="card" data-s="story" onclick="selCard(this)"><span class="ci">📖</span><span class="cn">Cuentos</span><span class="cd">Pausado · expresivo</span></div>
 </div></div>
-<div class="row">
-  <div class="field"><label>Velocidad</label><div class="sl"><input type="range" id="rES" min="80" max="300" step="5" value="140"><span id="rESv">140</span></div></div>
-</div>
 <div class="bi-box">
   <span style="font-size:16px">🇪🇸→🇬🇧</span>
   <span class="bl">Leer también en inglés británico</span>
@@ -142,17 +114,6 @@ textarea:focus{outline:none;border-color:#378ADD;}
 <div class="en-box" id="enBox">
   <div class="ts-hdr"><span class="ts-lbl">🇬🇧 Traducción al inglés (editable)</span><span class="ts" id="tsSt"></span></div>
   <textarea id="transTxt" style="min-height:75px;font-size:13px;" placeholder="Traducción automática…"></textarea>
-  <div class="row" style="margin-top:10px;">
-    <div class="field"><label>Velocidad EN</label><div class="sl"><input type="range" id="rEN" min="80" max="300" step="5" value="140"><span id="rENv">140</span></div></div>
-  </div>
-</div>
-<div class="phon">
-  <div class="phon-hdr" onclick="togglePhon()">🔤 Correcciones fonéticas <span id="dCnt" style="font-weight:400;opacity:.6"></span><span id="chev" style="margin-left:auto;font-size:12px;transition:transform .2s">▼</span></div>
-  <div class="phon-body" id="phonB">
-    <div class="dg"><span class="dh">Original</span><span class="dh">Pronunciación</span><div id="dRows"></div></div>
-    <button style="font-size:12px;padding:4px 10px;margin-top:4px;border-radius:6px;border:1px solid #ddd;background:#fff;cursor:pointer;" onclick="addRow('','')">+ Añadir</button>
-    <div class="prev" id="prevB"></div>
-  </div>
 </div>
 <div class="btn-row"><button id="btnG" onclick="generate()">▶ Generar MP3</button></div>
 <div class="res" id="res">
@@ -166,10 +127,7 @@ textarea:focus{outline:none;border-color:#378ADD;}
 </div>
 <script>
 let cs='airport',tt=null,bu=null;
-const SM={airport:{es:140,en:140},natural:{es:160,en:160},story:{es:130,en:130}};
-function selCard(el){document.querySelectorAll('.card').forEach(c=>c.classList.remove('active'));el.classList.add('active');cs=el.dataset.s;const m=SM[cs];document.getElementById('rES').value=m.es;document.getElementById('rESv').textContent=m.es;document.getElementById('rEN').value=m.en;document.getElementById('rENv').textContent=m.en;}
-document.getElementById('rES').addEventListener('input',function(){document.getElementById('rESv').textContent=this.value;});
-document.getElementById('rEN').addEventListener('input',function(){document.getElementById('rENv').textContent=this.value;});
+function selCard(el){document.querySelectorAll('.card').forEach(c=>c.classList.remove('active'));el.classList.add('active');cs=el.dataset.s;}
 function toggleBi(){const on=document.getElementById('biCk').checked;document.getElementById('enBox').classList.toggle('vis',on);if(on)doTrans();}
 async function doTrans(){
   const t=document.getElementById('txt').value.trim();if(!t)return;
@@ -180,15 +138,6 @@ async function doTrans(){
   catch{st.className='ts err';st.textContent='✗ Error';}
 }
 document.getElementById('txt').addEventListener('input',()=>{if(!document.getElementById('biCk').checked)return;clearTimeout(tt);tt=setTimeout(doTrans,900);});
-const DD=[['lengua','lén-gua'],['mengua','mén-gua'],['vergüenza','ber-güén-za'],['pingüino','pin-güí-no'],['lingüística','lin-güís-ti-ca'],['antiguo','an-tí-guo'],['agua','á-gua'],['guerra','gué-rra'],['guitarra','gi-tá-rra'],['águila','á-gi-la'],['ungüento','un-güén-to'],['bilingüe','bi-lín-güe']];
-let dict=DD.map(d=>[...d]);
-function renderDict(){const c=document.getElementById('dRows');c.innerHTML='';dict.forEach((p,i)=>{const a=mi(p[0],v=>{dict[i][0]=v;updP();});const b=mi(p[1],v=>{dict[i][1]=v;updP();});c.appendChild(a);c.appendChild(b);});document.getElementById('dCnt').textContent='('+dict.length+')';updP();}
-function mi(val,cb){const i=document.createElement('input');i.value=val;i.oninput=()=>cb(i.value);return i;}
-function addRow(a,b){dict.push([a,b]);renderDict();}
-function aphon(t){let o=t;dict.forEach(([a,b])=>{if(!a.trim())return;o=o.replace(new RegExp(a.replace(/[-\/\\^$*+?.()|[\]{}]/g,'\\$&'),'gi'),b);});return o;}
-function updP(){const r=document.getElementById('txt').value,p=aphon(r),b=document.getElementById('prevB');b.style.display=p!==r?'block':'none';b.textContent='⟶ '+p;}
-function togglePhon(){const b=document.getElementById('phonB'),c=document.getElementById('chev');b.classList.toggle('open');c.style.transform=b.classList.contains('open')?'rotate(180deg)':'';}
-setTimeout(()=>{renderDict();document.getElementById('txt').addEventListener('input',updP);},100);
 function setSt(m,s){document.getElementById('stTxt').textContent=m;document.getElementById('dot').className=s||'';}
 function setPb(p){document.getElementById('bar').style.width=p+'%';}
 async function generate(){
@@ -199,11 +148,11 @@ async function generate(){
   if(isBi&&!rawEN){setSt('Falta la traducción','err');return;}
   document.getElementById('res').style.display='block';
   document.getElementById('player').src='';
-  setPb(0);setSt('Generando audio…','run');
+  setPb(0);setSt('Generando con Google TTS…','run');
   document.getElementById('btnG').disabled=true;
   try{
-    const body={textES:rawES,style:cs,rateES:parseInt(document.getElementById('rES').value)};
-    if(isBi&&rawEN){body.textEN=rawEN;body.rateEN=parseInt(document.getElementById('rEN').value);}
+    const body={textES:rawES,style:cs};
+    if(isBi&&rawEN) body.textEN=rawEN;
     setPb(20);
     const r=await fetch('/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     setPb(70);
