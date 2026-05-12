@@ -1,7 +1,6 @@
-import os, re, base64, tempfile, io
+import os, re, base64, tempfile, struct, io
 from flask import Flask, request, jsonify
 from gtts import gTTS
-from pydub import AudioSegment
 
 app = Flask(__name__)
 
@@ -28,33 +27,45 @@ def prep_text(text, style, lang):
         text = re.sub(r'([.!?])\s+', r'\1... ', text)
     return text
 
+def make_silence_mp3(duration_ms=1200):
+    # Silencio en MP3 válido usando frame nulo
+    frame = b'\xff\xfb\x90\x00' + b'\x00' * 413
+    frames_needed = int(duration_ms / 26)
+    return frame * frames_needed
+
+def concat_mp3s(mp3_paths, silence_ms=1200):
+    parts = []
+    silence = make_silence_mp3(silence_ms)
+    for i, path in enumerate(mp3_paths):
+        with open(path, 'rb') as f:
+            data = f.read()
+        # Quitar ID3 tag si existe
+        if data[:3] == b'ID3':
+            size = (data[6] & 0x7f) << 21 | (data[7] & 0x7f) << 14 | (data[8] & 0x7f) << 7 | (data[9] & 0x7f)
+            data = data[10 + size:]
+        parts.append(data)
+        if i < len(mp3_paths) - 1:
+            parts.append(silence)
+    return b''.join(parts)
+
 def generate_mp3(text_es, style, text_en=None):
     with tempfile.TemporaryDirectory() as tmp:
-        # Generar ES
         es_text = prep_text(text_es, style, 'es')
         tts_es = gTTS(es_text, lang='es', tld='es', slow=(style=='airport'))
         es_mp3 = os.path.join(tmp, 'es.mp3')
         tts_es.save(es_mp3)
 
         if text_en:
-            # Generar EN
             en_text = prep_text(text_en, style, 'en')
             tts_en = gTTS(en_text, lang='en', tld='co.uk', slow=(style=='airport'))
             en_mp3 = os.path.join(tmp, 'en.mp3')
             tts_en.save(en_mp3)
-
-            # Unir con pausa
-            seg_es = AudioSegment.from_mp3(es_mp3)
-            seg_en = AudioSegment.from_mp3(en_mp3)
-            silence = AudioSegment.silent(duration=1200)
-            combined = seg_es + silence + seg_en
-            out_mp3 = os.path.join(tmp, 'out.mp3')
-            combined.export(out_mp3, format='mp3')
+            combined = concat_mp3s([es_mp3, en_mp3], silence_ms=1200)
         else:
-            out_mp3 = es_mp3
+            with open(es_mp3, 'rb') as f:
+                combined = f.read()
 
-        with open(out_mp3, 'rb') as f:
-            return base64.b64encode(f.read()).decode()
+        return base64.b64encode(combined).decode()
 
 HTML = """<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>Generador TTS</title>
 <style>
